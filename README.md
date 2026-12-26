@@ -29,7 +29,7 @@ This table is the honest state on 2026-11-20. "Tested" means run by the automate
 | Launcher, one process per app, file opening, Windows registration | Works. Tested |
 | Mitra PDF, Markdown Reader, Anything to MD | Work. Tested. No search, outline or read-aloud in Mitra PDF; scanned pages have no text |
 | Ask Mitra (one small question-and-answer model) | Works. Small models are quick and private and make mistakes |
-| Memory governor: one model at a time, a waiting line, per-model caps | Works. Tested, and held on a real 2 h 25 min recording (peak 975 MB under a 1,024 MB ceiling). One open case: a model is stopped only above the ceiling plus ten percent, and the speech model was once seen at 1,066 MB |
+| Memory governor: one model at a time, a waiting line, per-model caps | Works. Tested, and held on a real 2 h 25 min recording (peak 975 MB under a 1,024 MB ceiling). The speech model was once measured at 1,066 MB; since 2026-12-26 one sample above the ceiling stops it and transcription steps down to the next model (not yet rerun with real models on Windows) |
 | TwinMind: a recording or transcript in, a memo out | Works end to end, including a 2 h 25 min call with pause, hard stop and resume. **The memo of a long meeting is not good enough**: it is a list of short section notes, not a summary of the meeting |
 | TwinMind: meeting library (old and new meetings, tags, projects, search inside, across-meetings view, people list) | Built 2026-11-14. Tested, and the page was checked against a real archive of 2,597 transcripts |
 | TwinMind: names spelt right | A people list is given to the speech model and wrong spellings are replaced. Tested on text; not yet proven on real audio |
@@ -103,7 +103,7 @@ Four languages, each where it fits:
 
 - One model at a time, with a line. Whoever wants the model takes a ticket in `~/.mitra/run/line`. A question from a person goes ahead of a long job; long jobs go first come, first served. Nothing in the line times out.
 - A model whose estimate is above the ceiling, or which would leave less than `reserve_mb` free, is refused before it starts.
-- Each model is held to its own measured need plus about 10 percent, sampled twice a second, and stopped if it goes over. If it was stopped at its own cap and the ceiling still has room, it is run once more held to the ceiling, and that is logged.
+- Each model is held to its own measured need plus about 10 percent, sampled twice a second, and stopped if it stays 10 percent over that for 1.5 seconds, or at once if a sample is above the ceiling. No `--budget-mb` can raise the ceiling. Sampling is not an operating-system limit: a spike shorter than half a second is not seen. If it was stopped at its own cap and the ceiling still has room, it is run once more held to the ceiling, and that is logged.
 - A waiter whose caller has gone leaves the line; a running model whose caller has gone is stopped. A model stopped by hand ends with its own code, which a job treats as a stop and not as a failure.
 - Models run on CPU, below normal priority, so the footprint is the same on every device and screens stay responsive.
 

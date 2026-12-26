@@ -83,6 +83,21 @@ fn log_event(app: &str, kind: &str, data: Value) {
     }
 }
 
+/// The memory contract, in MiB of resident set summed over the model's process tree (shared
+/// pages are counted once per process, so a tree that shares memory reads high).
+///   ceiling  `model_budget_mb`: no run is allowed a larger budget, and one sample above it stops the model
+///   budget   this run's own cap, never above the ceiling; 10% over it for three samples stops the model
+/// This is polling every 500 ms, not an operating-system limit: a spike shorter than that is not seen.
+fn effective_budget(requested: Option<u64>, ceiling: u64) -> u64 {
+    requested.map_or(ceiling, |r| r.min(ceiling))
+}
+
+/// Whether to stop the model, given this sample. `over` counts consecutive samples above the run's own cap.
+fn over_budget(rss: u64, budget: u64, ceiling: u64, over: &mut u32) -> bool {
+    *over = if rss > budget.saturating_add(budget / 10) { over.saturating_add(1) } else { 0 };
+    rss > ceiling || *over >= 3
+}
+
 fn tree(sys: &System, root: Pid) -> Vec<Pid> {
     let mut all = vec![root];
     let mut i = 0;
@@ -218,11 +233,18 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
                        priority: "background".into(), what: String::new(), cmd: vec![] };
     while let Some(arg) = it.next() {
         let mut val = || it.next().unwrap_or_default();
+        // A size that does not parse must not turn into "no requirement" or "no cap".
+        let mb = |flag: &str, v: String| -> u64 {
+            v.parse().unwrap_or_else(|_| {
+                eprintln!("[governor] {flag} needs a whole number of MB, got {v:?}");
+                exit(2);
+            })
+        };
         match arg.as_str() {
             "--app" => a.app = val(),
             "--name" => a.name = val(),
-            "--est-mb" => a.est_mb = val().parse().unwrap_or(0),
-            "--budget-mb" => a.budget_mb = val().parse().ok(),
+            "--est-mb" => a.est_mb = mb("--est-mb", val()),
+            "--budget-mb" => a.budget_mb = Some(mb("--budget-mb", val())),
             "--timeout" => a.timeout_s = val().parse().unwrap_or(3600),
             "--wait" => a.wait_s = val().parse().unwrap_or(0),
             "--priority" => a.priority = val(),
@@ -248,8 +270,15 @@ fn parse(mut it: impl Iterator<Item = String>) -> Args {
 fn run(a: Args) -> ! {
     let c = config();
     let mut sys = System::new();
-    let budget = a.budget_mb.unwrap_or_else(|| cfg(&c, "model_budget_mb", 1024));
+    let ceiling = cfg(&c, "model_budget_mb", 1024);
+    let budget = effective_budget(a.budget_mb, ceiling);
     let reserve = cfg(&c, "reserve_mb", 800);
+    if budget == 0 {
+        refuse(&a.app, &a.name, "the model budget is 0 MB; check model_budget_mb and --budget-mb.".into());
+    }
+    if a.budget_mb.is_some_and(|r| r > ceiling) {
+        eprintln!("[governor] --budget-mb is above the {ceiling} MB ceiling; holding {} to the ceiling", a.name);
+    }
 
     if a.est_mb > budget {
         refuse(&a.app, &a.name, format!("it needs about {} MB and the model budget is {} MB.", a.est_mb, budget));
@@ -329,7 +358,7 @@ fn run(a: Args) -> ! {
     };
 
     let (_, avail) = ram(&mut sys);
-    if avail < a.est_mb + reserve {
+    if avail < a.est_mb.saturating_add(reserve) {
         unlock();
         refuse(&a.app, &a.name, format!("{avail} MB is free; it needs about {} MB and {reserve} MB must stay in reserve.", a.est_mb));
     }
@@ -361,9 +390,9 @@ fn run(a: Args) -> ! {
         }
         let rss = tree_rss_mb(&mut sys, root);
         peak = peak.max(rss);
-        over = if rss > budget + budget / 10 { over + 1 } else { 0 };
+        let too_big = over_budget(rss, budget, ceiling, &mut over);
         let (_, free) = ram(&mut sys);
-        let stop = if over >= 3 {
+        let stop = if too_big {
             Some((137, "over budget"))
         } else if free < reserve / 3 {
             Some((137, "system RAM critically low"))
@@ -539,5 +568,40 @@ fn main() {
             eprintln!("usage: mitra-governor run --app A --name N --est-mb E [--budget-mb B] [--timeout S] [--wait S] [--priority P] [--what TEXT] [--hold-stdin] -- <command...>\n       mitra-governor status | kill | optimize");
             exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_override_can_raise_the_ceiling() {
+        assert_eq!(effective_budget(None, 1024), 1024);
+        assert_eq!(effective_budget(Some(4000), 1024), 1024);
+        assert_eq!(effective_budget(Some(300), 1024), 300);
+    }
+
+    #[test]
+    fn the_ceiling_is_exact_and_immediate() {
+        let mut over = 0;
+        assert!(!over_budget(1024, 1024, 1024, &mut over));
+        assert!(over_budget(1025, 1024, 1024, &mut over));
+    }
+
+    #[test]
+    fn a_run_cap_below_the_ceiling_tolerates_a_short_spike_only() {
+        let mut over = 0;
+        assert!(!over_budget(200, 100, 1024, &mut over));
+        assert!(!over_budget(100, 100, 1024, &mut over)); // the spike passed: the count restarts
+        assert!(!over_budget(200, 100, 1024, &mut over));
+        assert!(!over_budget(200, 100, 1024, &mut over));
+        assert!(over_budget(200, 100, 1024, &mut over));
+    }
+
+    #[test]
+    fn huge_values_do_not_overflow() {
+        let mut over = 0;
+        assert!(!over_budget(5, u64::MAX, u64::MAX, &mut over));
     }
 }
